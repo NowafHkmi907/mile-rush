@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#070a12">
+<title>MILE RUSH</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,500;0,600;0,700;1,700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.js","three/addons/":"./vendor/three/examples/jsm/"}}</script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="lg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#22e6ff"/><stop offset="1" stop-color="#ff5a2a"/></linearGradient>
+    <symbol id="mark" viewBox="0 0 120 80">
+      <polygon points="0,80 22,0 44,0 22,80" fill="url(#lg)"/>
+      <polygon points="34,80 56,0 78,0 56,80" fill="url(#lg)" opacity=".85"/>
+      <polygon points="68,80 90,0 112,0 90,80" fill="url(#lg)" opacity=".7"/>
+      <polygon points="100,80 112,34 120,34 108,80" fill="#fff" opacity=".9"/>
+    </symbol>
+    <symbol id="coin" viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7 17 12 12 17 7 12Z" fill="currentColor"/></symbol>
+  </defs>
+</svg>
+
+<canvas id="gl"></canvas><div id="fps" style="display:none;position:fixed;top:6px;left:50%;transform:translateX(-50%);z-index:50;font:600 11px monospace;color:#22e6ff"></div>
+<div id="speedfx"></div>
+<div id="vignette"></div>
+
+<div id="app">
+
+  <!-- BOOT -->
+  <section id="boot" class="screen on">
+    <div class="boot-box">
+      <svg class="logo-mark"><use href="#mark"/></svg>
+      <div class="wordmark">MILE<b>RUSH</b></div>
+      <div class="bar"><i id="boot-bar"></i></div>
+      <small id="boot-msg">Loading garage…</small>
+    </div>
+  </section>
+
+  <!-- MENU -->
+  <section id="menu" class="screen">
+    <div class="topbar"><div class="wallet"><svg><use href="#coin"/></svg><b data-wallet>0</b></div></div>
+    <div class="menu-left">
+      <div class="brand"><svg class="logo-mark"><use href="#mark"/></svg><div class="wordmark">MILE<b>RUSH</b></div></div>
+      <div class="tagline">STRAIGHT-LINE DRAG RACING</div>
+      <nav class="menu-nav">
+        <button class="btn big primary" data-go="quick"><span>QUICK RACE</span><small>Pick a track and run</small></button>
+        <button class="btn big" data-go="career"><span>CAREER</span><small id="menu-career-sub">5 cups · 15 rounds</small></button>
+        <button class="btn big" data-go="garage"><span>GARAGE</span><small>Tune · paint · customise</small></button>
+        <div class="row2"><button class="btn" data-go="settings">SETTINGS</button><button class="btn" data-go="credits">CREDITS</button></div>
+      </nav>
+    </div>
+    <div class="car-tag"><b id="menu-car">—</b><small id="menu-car-sub">—</small></div>
+  </section>
+
+  <!-- QUICK RACE -->
+  <section id="quick" class="screen">
+    <div class="head"><button class="back" data-go="menu">‹ BACK</button><h2>QUICK RACE</h2><div class="wallet"><svg><use href="#coin"/></svg><b data-wallet>0</b></div></div>
+    <div class="split">
+      <div class="panel grow"><h3>TRACK</h3><div id="q-tracks" class="cards"></div></div>
+      <div class="panel side">
+        <h3>DISTANCE</h3><div id="q-dist" class="seg"></div>
+        <h3>OPPONENT</h3><div id="q-diff" class="seg"></div>
+        <h3>MODE</h3><div id="q-mode" class="seg"></div>
+        <div id="q-car" class="minicar"></div>
+        <button class="btn big primary" id="q-start">START RACE</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- CAREER -->
+  <section id="career" class="screen">
+    <div class="head"><button class="back" data-go="menu">‹ BACK</button><h2>CAREER</h2><div class="wallet"><svg><use href="#coin"/></svg><b data-wallet>0</b></div></div>
+    <div id="c-list" class="cups"></div>
+  </section>
+
+  <!-- GARAGE -->
+  <section id="garage" class="screen">
+    <div class="head"><button class="back" data-go="menu">‹ BACK</button><h2>GARAGE</h2><div class="wallet"><svg><use href="#coin"/></svg><b data-wallet>0</b></div></div>
+    <div class="g-left panel">
+      <div class="g-name"><h2 id="g-name">—</h2><small id="g-cls">—</small></div>
+      <div id="g-stats"></div>
+      <div id="g-est"></div>
+    </div>
+    <button class="g-arrow l" id="g-prev" aria-label="Previous car">‹</button>
+    <button class="g-arrow r" id="g-next" aria-label="Next car">›</button>
+    <div class="g-right panel">
+      <div class="tabs" id="g-tabs"><button data-tab="tune" class="on">UPGRADES</button><button data-tab="paint">PAINT</button><button data-tab="style">STYLE</button></div>
+      <div id="g-body"></div>
+    </div>
+    <div class="g-bottom"><button class="btn big primary" id="g-action">SELECT</button></div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="settings" class="screen">
+    <div class="head"><button class="back" data-go="menu">‹ BACK</button><h2>SETTINGS</h2><div></div></div>
+    <div class="panel wide" id="s-body"></div>
+  </section>
+
+  <!-- CREDITS -->
+  <section id="credits" class="screen">
+    <div class="head"><button class="back" data-go="menu">‹ BACK</button><h2>CREDITS</h2><div></div></div>
+    <div class="panel wide" id="cr-body"></div>
+  </section>
+
+  <!-- RACE HUD -->
+  <section id="hud" class="screen">
+    <div class="hud-top">
+      <div class="hud-timer"><small>TIME</small><b id="h-time">0.00</b></div>
+      <div id="h-tree"><i></i><i></i><i></i><i class="g"></i></div>
+      <div class="hud-prog">
+        <div id="h-bar"><span id="h-opp"></span><span id="h-me"></span></div>
+        <div class="hud-dist"><b id="h-dist">0</b> / <span id="h-total">402</span> m</div>
+      </div>
+    </div>
+    <button id="h-pause" aria-label="Pause">II</button>
+    <button id="h-cam" aria-label="Camera">CAM</button>
+    <div id="h-msg"></div>
+    <div id="h-hint"></div>
+    <div class="hud-gauge">
+      <canvas id="h-tach" width="440" height="440"></canvas>
+      <div class="hud-speed"><b id="h-spd">0</b><small id="h-unit">KM/H</small></div>
+      <div class="hud-gear" id="h-gear">N</div>
+      <div id="h-shift">SHIFT</div>
+    </div>
+    <div id="h-nitro"><div><i id="h-nitro-fill"></i></div><small>NITRO</small></div>
+    <div id="touch">
+      <button id="t-nitro" class="tbtn nitro"><span>NITRO</span></button>
+      <button id="t-shift" class="tbtn shift"><span>SHIFT ▲</span></button>
+      <button id="t-down" class="tbtn down"><span>▼</span></button>
+      <button id="t-gas" class="tbtn gas"><span>GAS</span></button>
+    </div>
+    <div id="rotate-hint">Rotate your phone for the best view</div>
+  </section>
+
+  <!-- RESULT -->
+  <section id="result" class="screen">
+    <div class="res-card">
+      <div class="res-title" id="r-title">VICTORY</div>
+      <div class="res-sub" id="r-sub"></div>
+      <div class="res-grid" id="r-grid"></div>
+      <div class="res-rewards" id="r-rewards"></div>
+      <div class="res-btns" id="r-btns"></div>
+    </div>
+  </section>
+
+  <!-- PAUSE -->
+  <section id="pause" class="screen">
+    <div class="res-card small">
+      <div class="res-title">PAUSED</div>
+      <div class="res-btns col">
+        <button class="btn big primary" data-pause="resume">RESUME</button>
+        <button class="btn" data-pause="restart">RESTART</button>
+        <button class="btn" data-pause="quit">QUIT TO MENU</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- LOADING -->
+  <section id="loading" class="screen">
+    <div class="boot-box"><svg class="logo-mark"><use href="#mark"/></svg><div class="bar"><i id="load-bar"></i></div><small id="load-msg">Preparing track…</small></div>
+  </section>
+
+  <div id="toast"></div>
+</div>
+<noscript>MILE RUSH needs JavaScript.</noscript>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
