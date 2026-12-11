@@ -1,0 +1,243 @@
+      return fs.readFile(file, (e, data) => { if (e) return notFound(res); zlib.gzip(data, { level: 6 }, (e2, z) => { if (e2) return notFound(res); gzCache.set(ck, z); send(z); }); });
+    }
+    headers['Content-Length'] = st.size; res.writeHead(200, headers);
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  });
+}
+function notFound(res) { res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('Not found'); }
+const json = (res, obj, code = 200) => { const b = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' }); res.end(b); };
+
+/* ------------------------------------------------------------------ leaderboard API */
+function leaderboard(q) {
+  const list = Object.entries(db.players).map(([id, p]) => ({ id, ...p }));
+  const pub = (p, rank, extra) => ({ rank, name: p.name, avatar: p.avatar, level: p.level, rating: Math.round(p.rating), wins: p.wins, games: p.games, ...extra });
+  if (q.type === 'et') {
+    const key = `${q.track || 'dunes'}|${+q.dist || 402}`;
+    return list.filter(p => p.best && p.best[key]).sort((a, b) => a.best[key] - b.best[key]).slice(0, 50).map((p, i) => pub(p, i + 1, { et: p.best[key], car: (p.bestCar || {})[key] }));
+  }
+  return list.filter(p => p.games > 0).sort((a, b) => b.rating - a.rating).slice(0, 50).map((p, i) => pub(p, i + 1));
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/api/health') return json(res, { ok: true, v: VERSION, online: sessions.size, queue: queue.length, matches: matches.size });
+  if (url.pathname === '/api/leaderboard') return json(res, { list: leaderboard(Object.fromEntries(url.searchParams)) });
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
+  try { serveStatic(req, res, url); } catch (e) { res.writeHead(400); res.end('Bad request'); }
+});
+
+/* ------------------------------------------------------------------ minimal WebSocket (RFC 6455) */
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+function frame(op, payload) {
+  const len = payload.length; let h;
+  if (len < 126) h = Buffer.from([0x80 | op, len]);
+  else if (len < 65536) { h = Buffer.alloc(4); h[0] = 0x80 | op; h[1] = 126; h.writeUInt16BE(len, 2); }
+  else { h = Buffer.alloc(10); h[0] = 0x80 | op; h[1] = 127; h.writeBigUInt64BE(BigInt(len), 2); }
+  return Buffer.concat([h, payload]);
+}
+class WS {
+  constructor(socket, onMsg, onClose) {
+    this.s = socket; this.buf = Buffer.alloc(0); this.frag = null; this.alive = true; this.closed = false; this.onMsg = onMsg; this.onClose = onClose;
+    socket.setNoDelay(true); socket.setTimeout(0);
+    socket.on('data', d => { try { this.feed(d); } catch (e) { this.close(1002); } });
+    socket.on('close', () => this.end()); socket.on('error', () => this.end());
+  }
+  end() { if (this.closed) return; this.closed = true; this.onClose(); }
+  send(obj) { if (this.closed || this.s.destroyed) return; try { this.s.write(frame(1, Buffer.from(JSON.stringify(obj)))); } catch (_) { /* gone */ } }
+  close(code = 1000) { if (this.closed) return; try { const b = Buffer.alloc(2); b.writeUInt16BE(code); this.s.write(frame(8, b)); } catch (_) {} this.s.end(); setTimeout(() => this.s.destroy(), 500).unref(); }
+  feed(d) {
+    this.buf = Buffer.concat([this.buf, d]);
+    for (;;) {
+      const b = this.buf; if (b.length < 2) return;
+      const fin = !!(b[0] & 0x80), op = b[0] & 15, masked = !!(b[1] & 0x80); let len = b[1] & 127, off = 2;
+      if (len === 126) { if (b.length < 4) return; len = b.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (b.length < 10) return; len = Number(b.readBigUInt64BE(2)); off = 10; }
+      if (len > 65536) throw new Error('too big');
+      if (!masked) throw new Error('unmasked');
+      if (b.length < off + 4 + len) return;
+      const mask = b.subarray(off, off + 4), data = Buffer.from(b.subarray(off + 4, off + 4 + len));
+      for (let i = 0; i < len; i++) data[i] ^= mask[i & 3];
+      this.buf = b.subarray(off + 4 + len);
+      if (op === 8) { this.close(1000); return; }
+      if (op === 9) { this.s.write(frame(10, data)); continue; }
+      if (op === 10) { this.alive = true; continue; }
+      if (op === 1 || op === 0) {
+        if (op === 1) this.frag = [];
+        if (!this.frag) continue;
+        this.frag.push(data); if (!fin) continue;
+        const msg = Buffer.concat(this.frag).toString('utf8'); this.frag = null; this.onMsg(msg);
+      }
+    }
+  }
+}
+server.on('upgrade', (req, socket) => {
+  const url = new URL(req.url, 'http://x'), key = req.headers['sec-websocket-key'];
+  if (url.pathname !== '/ws' || !key || (req.headers.upgrade || '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
+  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+  newSession(socket);
+});
+
+/* ------------------------------------------------------------------ sessions, matchmaking, matches */
+const sessions = new Set(), queue = [], rooms = new Map(), matches = new Map();
+const clean = (s, n) => String(s == null ? '' : s).replace(/[^A-Za-z0-9 _-]/g, '').trim().toUpperCase().slice(0, n);
+const hexColor = c => (/^#[0-9a-fA-F]{6}$/.test(c) ? c : '#00D6FF');
+const finishes = ['gloss', 'metallic', 'pearl', 'matte', 'chrome'];
+const bcast = () => { const m = { t: 'online', n: sessions.size }; for (const s of sessions) if (s.ready) s.ws.send(m); };
+setInterval(bcast, 15000).unref();
+
+function newSession(socket) {
+  const S = { ws: null, id: null, ready: false, match: null, side: null, msgs: 0, mt: Date.now(), car: null };
+  S.ws = new WS(socket, raw => onMsg(S, raw), () => drop(S));
+  sessions.add(S);
+  S.hb = setInterval(() => { if (!S.ws.alive) return S.ws.close(1001); S.ws.alive = false; try { socket.write(frame(9, Buffer.alloc(0))); } catch (_) {} }, 20000); S.hb.unref();
+}
+function drop(S) {
+  clearInterval(S.hb); sessions.delete(S);
+  const qi = queue.indexOf(S); if (qi >= 0) queue.splice(qi, 1);
+  for (const [c, r] of rooms) if (r.host === S) rooms.delete(c);
+  if (S.match) leaveMatch(S, true);
+  bcast();
+}
+function onMsg(S, raw) {
+  const now = Date.now(); if (now - S.mt > 1000) { S.mt = now; S.msgs = 0; } if (++S.msgs > 60) return;   // flood guard
+  let m; try { m = JSON.parse(raw); } catch (_) { return; }
+  if (!m || typeof m.t !== 'string') return;
+  if (m.t === 'hello') return hello(S, m);
+  if (m.t === 'ping') return S.ws.send({ t: 'pong', c: m.c, s: Date.now() });
+  if (!S.ready) return;
+  switch (m.t) {
+    case 'queue': return enqueue(S, m);
+    case 'unqueue': { const i = queue.indexOf(S); if (i >= 0) queue.splice(i, 1); return S.ws.send({ t: 'idle' }); }
+    case 'room_create': return roomCreate(S, m);
+    case 'room_join': return roomJoin(S, m);
+    case 'room_cancel': for (const [c, r] of rooms) if (r.host === S) rooms.delete(c); return S.ws.send({ t: 'idle' });
+    case 'ready': return matchReady(S);
+    case 'p': return relay(S, m);
+    case 'fin': return matchFin(S, m);
+    case 'leave': if (S.match) leaveMatch(S, false); return;
+    case 'board': return S.ws.send({ t: 'board', list: leaderboard(m) });
+  }
+}
+
+function hello(S, m) {
+  const id = String(m.id || ''), secret = String(m.secret || '');
+  if (!/^[a-z0-9-]{12,64}$/.test(id) || secret.length < 16 || secret.length > 128) return S.ws.close(1008);
+  let p = db.players[id];
+  if (p) { if (p.h !== sha(secret)) { S.ws.send({ t: 'error', code: 'auth', msg: 'Identity mismatch' }); return S.ws.close(1008); } }
+  else { p = db.players[id] = { h: sha(secret), name: 'DRIVER', avatar: 0, level: 1, rating: 1000, wins: 0, losses: 0, games: 0, best: {}, bestCar: {}, created: Date.now() }; }
+  for (const o of sessions) if (o !== S && o.id === id && o.ready) { o.ws.send({ t: 'error', code: 'dup', msg: 'Signed in from another tab' }); o.ws.close(1000); }
+  p.name = clean(m.name, 14) || 'DRIVER'; p.avatar = Math.max(0, Math.min(7, m.avatar | 0)); p.level = Math.max(1, Math.min(99, m.level | 0)); p.seen = Date.now();
+  S.id = id; S.ready = true; markDirty();
+  S.ws.send({ t: 'welcome', v: VERSION, s: Date.now(), me: pubOf(p), n: sessions.size });
+  bcast();
+}
+const pubOf = p => ({ name: p.name, avatar: p.avatar, level: p.level, rating: Math.round(p.rating), wins: p.wins, losses: p.losses, games: p.games });
+
+function loadout(S, m) {
+  if (!RULES) return null;
+  const car = RULES.d.carById(m.car); if (!car) return null;
+  S.car = { id: car.id, tune: clampTune(car, m.tune), color: hexColor(m.color), finish: finishes.includes(m.finish) ? m.finish : 'gloss' };
+  const tr = RULES.d.trackById(m.track) ? m.track : 'dunes', dist = [402, 805, 1609].includes(+m.dist) ? +m.dist : 402;
+  return { track: tr, dist };
+}
+function enqueue(S, m) {
+  if (S.match) return;
+  const o = loadout(S, m); if (!o) return S.ws.send({ t: 'error', code: 'bad', msg: 'Invalid car' });
+  S.want = o; const i = queue.indexOf(S); if (i >= 0) queue.splice(i, 1);
+  const pi = queue.findIndex(q => q.want.dist === o.dist && q.id !== S.id);
+  if (pi >= 0) { const other = queue.splice(pi, 1)[0]; return startMatch(other, S, other.want.track, o.dist, 'quick'); }
+  queue.push(S); S.ws.send({ t: 'queued', n: queue.length });
+}
+function roomCreate(S, m) {
+  if (S.match) return; const o = loadout(S, m); if (!o) return S.ws.send({ t: 'error', code: 'bad', msg: 'Invalid car' });
+  for (const [c, r] of rooms) if (r.host === S) rooms.delete(c);
+  let code; do { code = crypto.randomBytes(3).toString('hex').toUpperCase().replace(/[01OI]/g, 'X').slice(0, 5); } while (rooms.has(code));
+  rooms.set(code, { host: S, track: o.track, dist: o.dist, at: Date.now() }); S.want = o;
+  S.ws.send({ t: 'room', code, track: o.track, dist: o.dist });
+  setTimeout(() => { const r = rooms.get(code); if (r && r.host === S) { rooms.delete(code); S.ws.send({ t: 'idle', why: 'room expired' }); } }, 10 * 60e3).unref();
+}
+function roomJoin(S, m) {
+  if (S.match) return; const code = clean(m.code, 8), r = rooms.get(code);
+  if (!r || r.host.match || r.host.ws.closed) return S.ws.send({ t: 'error', code: 'room', msg: 'Room not found' });
+  if (r.host === S) return S.ws.send({ t: 'error', code: 'room', msg: 'That is your own room' });
+  const o = loadout(S, { ...m, track: r.track, dist: r.dist }); if (!o) return S.ws.send({ t: 'error', code: 'bad', msg: 'Invalid car' });
+  rooms.delete(code); startMatch(r.host, S, r.track, r.dist, 'room');
+}
+
+function startMatch(A, B, track, dist, kind) {
+  const id = crypto.randomBytes(6).toString('hex'), M = { id, kind, track, dist, a: A, b: B, ready: { a: false, b: false }, fin: { a: null, b: null }, at: 0, state: 'wait', created: Date.now() };
+  matches.set(id, M); A.match = B.match = M; A.side = 'a'; B.side = 'b';
+  const card = S => { const p = db.players[S.id]; return { ...pubOf(p), car: S.car.id, tune: S.car.tune, color: S.car.color, finish: S.car.finish }; };
+  A.ws.send({ t: 'match', mid: id, kind, track, dist, opp: card(B) }); B.ws.send({ t: 'match', mid: id, kind, track, dist, opp: card(A) });
+  M.timer = setTimeout(() => { if (M.state === 'wait') cancelMatch(M, 'Opponent took too long to load'); }, 45000);
+}
+const other = S => (S.side === 'a' ? S.match.b : S.match.a);
+function cancelMatch(M, why) {
+  if (M.state === 'done') return; M.state = 'done'; clearTimeout(M.timer); clearTimeout(M.timer2);
+  for (const S of [M.a, M.b]) { if (S.match === M) { S.match = null; S.side = null; S.ws.send({ t: 'cancel', why }); } }
+  matches.delete(M.id);
+}
+function matchReady(S) {
+  const M = S.match; if (!M || M.state !== 'wait') return; M.ready[S.side] = true;
+  if (M.ready.a && M.ready.b) {
+    M.state = 'run'; clearTimeout(M.timer); M.at = Date.now() + 4200;               // green light, in server time
+    M.a.ws.send({ t: 'start', at: M.at }); M.b.ws.send({ t: 'start', at: M.at });
+    M.timer = setTimeout(() => settle(M, 'timeout'), 150000);                          // hard cap for a whole match
+  } else other(S).ws.send({ t: 'opp_ready' });
+}
+function relay(S, m) {
+  const M = S.match; if (!M || M.state !== 'run') return;
+  if (typeof m.i !== 'number' || typeof m.x !== 'number' || !isFinite(m.x) || m.i < 0 || m.i > 4000) return;
+  other(S).ws.send({ t: 'p', i: m.i | 0, x: Math.round(m.x * 10) / 10, r: typeof m.r === 'number' ? Math.max(0, Math.min(3, m.r)) : undefined });
+}
+function matchFin(S, m) {
+  const M = S.match; if (!M || M.state !== 'run' || M.fin[S.side]) return;
+  const arrived = Date.now(), et = +m.et, react = +m.react, trap = +m.trap;
+  let ok = isFinite(et) && isFinite(react) && isFinite(trap) && react >= 0 && react < 3 && et > 3 && et < 140;
+  let why = '';
+  if (ok) {
+    const f = floorET(S.car.id, S.car.tune, M.dist);
+    if (f && et < f.et * 0.92) { ok = false; why = 'faster than the car can physically run'; }
+    else if (f && trap > f.trap * 1.12) { ok = false; why = 'impossible trap speed'; }
+    const elapsed = (arrived - M.at) / 1000;                                           // real seconds since the green light
+    if (ok && react + et < elapsed * CLOCK - 1.2) { ok = false; why = 'time does not match the clock'; }   // generous: slow phones run the sim slower than wall-clock
+  }
+  M.fin[S.side] = { ok, et, react, trap, why };
+  other(S).ws.send({ t: 'fin', et: ok ? et : null, react: ok ? react : null, trap: ok ? trap : null });
+  if (M.fin.a && M.fin.b) settle(M, 'both');
+  else if (!M.timer2) M.timer2 = setTimeout(() => settle(M, 'dnf'), 30000);           // the other one has 30 s to cross the line
+}
+function leaveMatch(S, disconnected) {
+  const M = S.match; if (!M) return;
+  if (M.state === 'wait') { S.match = null; S.side = null; cancelMatch(M, 'Opponent left'); return; }
+  if (M.state === 'run') { M.fin[S.side] = M.fin[S.side] || { ok: false, forfeit: true }; return settle(M, 'forfeit'); }
+  S.match = null; S.side = null;
+}
+function elo(ra, rb, score) { const e = 1 / (1 + Math.pow(10, (rb - ra) / 400)); return 24 * (score - e); }
+function settle(M, how) {
+  if (M.state !== 'run') return; M.state = 'done'; clearTimeout(M.timer); clearTimeout(M.timer2);
+  const good = s => M.fin[s] && M.fin[s].ok, g = s => M.fin[s].react + M.fin[s].et;
+  let winner;
+  if (good('a') && good('b')) winner = g('a') <= g('b') ? 'a' : 'b';
+  else if (good('a')) winner = 'a'; else if (good('b')) winner = 'b'; else winner = null;
+  if (how === 'forfeit' && !winner) { const loser = M.fin.a && M.fin.a.forfeit ? 'a' : 'b'; winner = loser === 'a' ? 'b' : 'a'; }
+  const A = M.a, B = M.b, pa = db.players[A.id], pb = db.players[B.id];
+  const ranked = M.kind === 'quick' && winner;
+  let da = 0, db_ = 0;
+  if (pa && pb) {
+    pa.games++; pb.games++;
+    if (winner) { const w = winner === 'a' ? pa : pb, l = winner === 'a' ? pb : pa; w.wins++; l.losses++; }
+    if (ranked) { da = elo(pa.rating, pb.rating, winner === 'a' ? 1 : 0); db_ = -da; pa.rating = Math.max(100, pa.rating + da); pb.rating = Math.max(100, pb.rating + db_); }
+    for (const [S, p] of [[A, pa], [B, pb]]) { const f = M.fin[S.side]; if (f && f.ok) { const k = `${M.track}|${M.dist}`; if (!p.best[k] || f.et < p.best[k]) { p.best[k] = Math.round(f.et * 1000) / 1000; p.bestCar[k] = S.car.id; } } }
+    markDirty();
+  }
+  const send = (S, o, mine, dlt, p) => { if (!S.ws.closed) S.ws.send({ t: 'result', win: winner === S.side, draw: !winner, how, ranked: !!ranked, delta: Math.round(dlt * 10) / 10, rating: Math.round(p.rating), you: M.fin[S.side] || null, opp: o ? { et: o.ok ? o.et : null, react: o.ok ? o.react : null, trap: o.ok ? o.trap : null, forfeit: !!o.forfeit } : null }); };
+  send(A, M.fin.b, M.fin.a, da, pa); send(B, M.fin.a, M.fin.b, db_, pb);
+  A.match = B.match = null; A.side = B.side = null; matches.delete(M.id);
+}
+
+server.listen(PORT, '0.0.0.0', () => log('MILE RUSH ' + VERSION + ' listening on :' + PORT));
+process.on('SIGTERM', () => { try { fs.writeFileSync(DB_FILE, JSON.stringify(db)); } catch (_) {} process.exit(0); });
+process.on('uncaughtException', e => log('uncaught:', e && e.stack || e));
